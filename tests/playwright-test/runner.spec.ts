@@ -808,6 +808,63 @@ test('SIGHUP should run global teardown when stdout/stderr are closed', { annota
   expect(fs.existsSync(markerFile)).toBe(true);
 });
 
+test('SIGHUP should run global teardown when stdout/stderr emit EIO', { annotation: { type: 'issue', description: 'https://github.com/microsoft/playwright/issues/44738' } }, async ({ interactWithTestRunner }, testInfo) => {
+  test.skip(process.platform === 'win32', 'No sending SIGHUP on Windows');
+
+  const markerFile = testInfo.outputPath('teardown-ran.txt');
+  const testProcess = await interactWithTestRunner({
+    'playwright.config.ts': `
+      export default {
+        globalTeardown: './globalTeardown.ts',
+        reporter: './reporter.ts',
+      };
+    `,
+    'reporter.ts': `
+      import fs from 'fs';
+      const emitEIO = () => new Promise<void>(resolve => setImmediate(() => {
+        process.stdout.emit('error', Object.assign(new Error('write EIO'), { code: 'EIO' }));
+        process.stderr.emit('error', Object.assign(new Error('write EIO'), { code: 'EIO' }));
+        resolve();
+      }));
+      export default class MyReporter {
+        onStdOut(chunk: string | Buffer) {
+          if (String(chunk).includes('%%TEST-RUNNING%%')) {
+            // Simulate EIO from a closed controlling terminal arriving before SIGHUP.
+            void emitEIO().then(() => console.log('\\n%%SEND-SIGNAL%%'));
+          }
+        }
+        async onExit() {
+          await emitEIO();
+          fs.appendFileSync(${JSON.stringify(markerFile)}, 'onExit\\n');
+        }
+      }
+    `,
+    'globalTeardown.ts': `
+      import fs from 'fs';
+      export default async function() {
+        await new Promise<void>(resolve => setImmediate(() => {
+          process.stdout.emit('error', Object.assign(new Error('write EIO'), { code: 'EIO' }));
+          process.stderr.emit('error', Object.assign(new Error('write EIO'), { code: 'EIO' }));
+          resolve();
+        }));
+        fs.appendFileSync(${JSON.stringify(markerFile)}, 'teardown\\n');
+      }
+    `,
+    'a.spec.ts': `
+      import { test } from '@playwright/test';
+      test('interrupted', async () => {
+        console.log('\\n%%TEST-RUNNING%%');
+        await new Promise(() => {});
+      });
+    `,
+  }, { workers: 1 });
+  await testProcess.waitForOutput('%%SEND-SIGNAL%%');
+  process.kill(-testProcess.process.pid!, 'SIGHUP');
+  const { exitCode } = await testProcess.exited;
+  expect(exitCode).toBe(128 + os.constants.signals.SIGHUP);
+  expect(fs.readFileSync(markerFile, 'utf8')).toBe('teardown\nonExit\n');
+});
+
 test('unhandled exception in test.fail should restart worker and continue', async ({ runInlineTest }) => {
   const files = {
     'a.spec.ts': `
