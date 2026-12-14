@@ -776,6 +776,38 @@ for (const signal of ['SIGTERM', 'SIGHUP'] as const) {
   });
 }
 
+test('SIGHUP should run global teardown when stdout/stderr are closed', { annotation: { type: 'issue', description: 'https://github.com/microsoft/playwright/issues/44738' } }, async ({ interactWithTestRunner }, testInfo) => {
+  test.skip(process.platform === 'win32', 'No sending SIGHUP on Windows');
+
+  const markerFile = testInfo.outputPath('teardown-ran.txt');
+  const testProcess = await interactWithTestRunner({
+    'playwright.config.ts': `
+      export default { globalTeardown: './globalTeardown.ts' };
+    `,
+    'globalTeardown.ts': `
+      import fs from 'fs';
+      export default async function() {
+        console.log('teardown writing to closed stdout');
+        fs.writeFileSync(${JSON.stringify(markerFile)}, 'yes');
+      }
+    `,
+    'a.spec.ts': `
+      import { test } from '@playwright/test';
+      test('interrupted', async () => {
+        console.log('\\n%%SEND-SIGNAL%%');
+        await new Promise(() => {});
+      });
+    `,
+  }, { workers: 1 });
+  await testProcess.waitForOutput('%%SEND-SIGNAL%%');
+  testProcess.process.stdout!.destroy();
+  testProcess.process.stderr!.destroy();
+  process.kill(-testProcess.process.pid!, 'SIGHUP');
+  const { exitCode } = await testProcess.exited;
+  expect(exitCode).toBe(128 + os.constants.signals.SIGHUP);
+  expect(fs.existsSync(markerFile)).toBe(true);
+});
+
 test('unhandled exception in test.fail should restart worker and continue', async ({ runInlineTest }) => {
   const files = {
     'a.spec.ts': `

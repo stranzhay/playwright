@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+import os from 'os';
 import timers from 'timers/promises';
 import { test, expect } from './playwright-test-fixtures';
 
@@ -781,3 +782,133 @@ test('buffer mode', async ({ runWatchTest, writeFiles }) => {
   await testProcess.waitForOutput('a.test.ts:3:7 › passes');
   await testProcess.waitForOutput('b.test.ts:3:7 › passes');
 });
+
+for (const signal of ['SIGTERM', 'SIGHUP'] as const) {
+  test(`should run teardown and exit on ${signal} while idle`, { annotation: { type: 'issue', description: 'https://github.com/microsoft/playwright/issues/44738' } }, async ({ runWatchTest, findFreePort }) => {
+    test.skip(process.platform === 'win32', `No sending ${signal} on Windows`);
+
+    const port = await findFreePort();
+    const testProcess = await runWatchTest({
+      'server.js': `
+        const http = require('http');
+        http.createServer((req, res) => res.end('ok')).listen(${port}, '127.0.0.1', () => {
+          console.log('%%SERVER-PID=' + process.pid + '%%');
+        });
+      `,
+      'playwright.config.ts': `
+        export default {
+          globalTeardown: './globalTeardown.ts',
+          webServer: {
+            command: 'node server.js',
+            url: 'http://127.0.0.1:${port}',
+            stdout: 'pipe',
+          },
+        };
+      `,
+      'globalTeardown.ts': `
+        export default async function() {
+          console.log('%%running-teardown%%');
+        }
+      `,
+      'a.test.ts': `
+        import { test } from '@playwright/test';
+        test('passes', () => {});
+      `,
+    });
+
+    let serverPid: number | undefined;
+    try {
+      await testProcess.waitForOutput('%%SERVER-PID=');
+      await testProcess.waitForOutput('Waiting for file changes.');
+      const pidMatch = testProcess.output.match(/%%SERVER-PID=(\d+)%%/);
+      expect(pidMatch).toBeTruthy();
+      serverPid = +pidMatch![1];
+
+      process.kill(testProcess.process.pid!, signal);
+      const { exitCode } = await testProcess.exited;
+      expect(exitCode).toBe(128 + os.constants.signals[signal]);
+      expect(testProcess.output).toContain('%%running-teardown%%');
+      await expect.poll(() => {
+        try {
+          process.kill(serverPid!, 0);
+          return true;
+        } catch {
+          return false;
+        }
+      }, { timeout: 2000 }).toBe(false);
+    } finally {
+      if (serverPid) {
+        try {
+          process.kill(serverPid, 'SIGKILL');
+        } catch {}
+      }
+    }
+  });
+
+  test(`should stop run, run teardown, and exit on ${signal} mid-run`, { annotation: { type: 'issue', description: 'https://github.com/microsoft/playwright/issues/44738' } }, async ({ runWatchTest, findFreePort }) => {
+    test.skip(process.platform === 'win32', `No sending ${signal} on Windows`);
+
+    const port = await findFreePort();
+    const testProcess = await runWatchTest({
+      'server.js': `
+        const http = require('http');
+        http.createServer((req, res) => res.end('ok')).listen(${port}, '127.0.0.1', () => {
+          console.log('%%SERVER-PID=' + process.pid + '%%');
+        });
+      `,
+      'playwright.config.ts': `
+        export default {
+          globalTeardown: './globalTeardown.ts',
+          webServer: {
+            command: 'node server.js',
+            url: 'http://127.0.0.1:${port}',
+            stdout: 'pipe',
+          },
+        };
+      `,
+      'globalTeardown.ts': `
+        export default async function() {
+          console.log('%%running-teardown%%');
+        }
+      `,
+      'a.test.ts': `
+        import { test } from '@playwright/test';
+        test('slow', async () => {
+          console.log('%%test-started%%');
+          await new Promise(() => {});
+        });
+      `,
+    });
+
+    let serverPid: number | undefined;
+    try {
+      await testProcess.waitForOutput('%%SERVER-PID=');
+      await testProcess.waitForOutput('Waiting for file changes.');
+      const pidMatch = testProcess.output.match(/%%SERVER-PID=(\d+)%%/);
+      expect(pidMatch).toBeTruthy();
+      serverPid = +pidMatch![1];
+
+      testProcess.write('\r\n');
+      await testProcess.waitForOutput('%%test-started%%');
+
+      process.kill(testProcess.process.pid!, signal);
+      const { exitCode } = await testProcess.exited;
+      expect(exitCode).toBe(128 + os.constants.signals[signal]);
+      expect(testProcess.output).toContain('%%running-teardown%%');
+      await expect.poll(() => {
+        try {
+          process.kill(serverPid!, 0);
+          return true;
+        } catch {
+          return false;
+        }
+      }, { timeout: 2000 }).toBe(false);
+    } finally {
+      if (serverPid) {
+        try {
+          process.kill(serverPid, 'SIGKILL');
+        } catch {}
+      }
+    }
+  });
+}

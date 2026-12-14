@@ -15,6 +15,7 @@
  */
 
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import url from 'url';
 import * as yazl from 'yazl';
@@ -3890,6 +3891,41 @@ test('should print show-report command with path relative to npm invocation dir'
   expect(result.exitCode).toBe(0);
   expect(result.output).toContain(`npx playwright show-report ${path.join('sub', 'playwright-report')}\n`);
 });
+
+for (const signal of ['SIGTERM', 'SIGHUP'] as const) {
+  test(`should not serve HTML report on ${signal}`, { annotation: { type: 'issue', description: 'https://github.com/microsoft/playwright/issues/44738' } }, async ({ interactWithTestRunner, findFreePort }, testInfo) => {
+    test.skip(process.platform === 'win32', `No sending ${signal} on Windows`);
+
+    const port = await findFreePort();
+    const testProcess = await interactWithTestRunner({
+      'playwright.config.ts': `
+        delete process.env.CI;
+        delete process.env.CLAUDECODE;
+        delete process.env.COPILOT_CLI;
+        process.stdin.isTTY = true;
+        export default {
+          reporter: [['list'], ['html', { open: 'on-failure', port: ${port} }]],
+        };
+      `,
+      'a.test.js': `
+        import { test, expect } from '@playwright/test';
+        test('fails', () => {
+          expect(1).toBe(2);
+        });
+        test('slow', async () => {
+          console.log('\\n%%SEND-SIGNAL%%');
+          await new Promise(() => {});
+        });
+      `,
+    }, { workers: 1 });
+    await testProcess.waitForOutput('%%SEND-SIGNAL%%');
+    process.kill(testProcess.process.pid!, signal);
+    const { exitCode } = await testProcess.exited;
+    expect(exitCode).toBe(128 + os.constants.signals[signal]);
+    expect(testProcess.output).not.toContain('Serving HTML report at');
+    expect(fs.existsSync(testInfo.outputPath('playwright-report', 'index.html'))).toBe(true);
+  });
+}
 
 test.describe('show-report .zip support', () => {
   test('should serve a zipped report', async ({ runInlineTest, childProcess, findFreePort, page }, testInfo) => {

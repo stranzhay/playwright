@@ -27,6 +27,7 @@ import { getPackageManagerExecCommand } from '@utils/env';
 import { eventsHelper } from '@utils/eventsHelper';
 
 import { separator, terminalScreen } from '../reporters/base';
+import { SignalWatcher } from './signalWatcher';
 import { TestServerDispatcher } from './testServer';
 import { TeleSuiteUpdater } from '../isomorphic/teleSuiteUpdater';
 import { TestServerConnection  } from '../isomorphic/testServerConnection';
@@ -132,146 +133,176 @@ export async function runWatchModeLoop(configLocation: ConfigLocation, initialOp
   });
   testServerConnection.onReport(report => teleSuiteUpdater.processTestReportEvent(report));
 
-  await testServerConnection.initialize({
-    interceptStdio: false,
-    watchTestDirs: true,
-  });
-  await testServerConnection.runGlobalSetup({});
-
-  const { report } = await testServerConnection.listTests({});
-  teleSuiteUpdater.processListReport(report);
-
-  const projectNames = teleSuiteUpdater.rootSuite!.suites.map(s => s.title);
-
-  let lastRun: { type: 'changed' | 'regular' | 'failed', failedTestIds?: string[], dirtyTestIds?: string[] } = { type: 'regular' };
+  const signalWatcher = new SignalWatcher();
   let result: reporterTypes.FullResult['status'] = 'passed';
+  try {
+    await testServerConnection.initialize({
+      interceptStdio: false,
+      watchTestDirs: true,
+    });
+    await testServerConnection.runGlobalSetup({});
 
-  while (true) {
-    if (bufferMode)
-      printBufferPrompt(dirtyTestFiles, teleSuiteUpdater.config!.rootDir);
-    else
-      printPrompt();
-
-    const waitForCommand = readCommand();
-    const command = await Promise.race([
-      onDirtyTests,
-      waitForCommand.result,
-    ]);
-    if (command === 'changed')
-      waitForCommand.dispose();
-    if (bufferMode && command === 'changed')
-      continue;
-
-    const shouldRunChangedFiles = bufferMode ? command === 'run' : command === 'changed';
-    if (shouldRunChangedFiles) {
-      if (dirtyTestIds.size === 0)
-        continue;
-
-      const testIds = [...dirtyTestIds];
-      dirtyTestIds.clear();
-      dirtyTestFiles.clear();
-      await runTests(options, testServerConnection, { testIds, title: 'files changed' });
-      lastRun = { type: 'changed', dirtyTestIds: testIds };
-      continue;
+    if (!signalWatcher.hadSignal()) {
+      const { report } = await testServerConnection.listTests({});
+      teleSuiteUpdater.processListReport(report);
     }
 
-    if (command === 'run') {
-      // All means reset filters.
-      await runTests(options, testServerConnection);
-      lastRun = { type: 'regular' };
-      continue;
-    }
+    const projectNames = teleSuiteUpdater.rootSuite?.suites.map(s => s.title) ?? [];
 
-    if (command === 'project') {
-      const { selectedProjects } = await enquirer.prompt<{ selectedProjects: string[] }>({
-        type: 'multiselect',
-        name: 'selectedProjects',
-        message: 'Select projects',
-        choices: projectNames,
-      }).catch(() => ({ selectedProjects: null }));
-      if (!selectedProjects)
-        continue;
-      options.projects = selectedProjects.length ? selectedProjects : undefined;
-      await runTests(options, testServerConnection);
-      lastRun = { type: 'regular' };
-      continue;
-    }
+    let lastRun: { type: 'changed' | 'regular' | 'failed', failedTestIds?: string[], dirtyTestIds?: string[] } = { type: 'regular' };
 
-    if (command === 'file') {
-      const { filePattern } = await enquirer.prompt<{ filePattern: string }>({
-        type: 'text',
-        name: 'filePattern',
-        message: 'Input filename pattern (regex)',
-      }).catch(() => ({ filePattern: null }));
-      if (filePattern === null)
-        continue;
-      if (filePattern.trim())
-        options.files = filePattern.split(' ');
+    while (!signalWatcher.hadSignal()) {
+      if (bufferMode)
+        printBufferPrompt(dirtyTestFiles, teleSuiteUpdater.config!.rootDir);
       else
-        options.files = undefined;
-      await runTests(options, testServerConnection);
-      lastRun = { type: 'regular' };
-      continue;
-    }
+        printPrompt();
 
-    if (command === 'grep') {
-      const { testPattern } = await enquirer.prompt<{ testPattern: string }>({
-        type: 'text',
-        name: 'testPattern',
-        message: 'Input test name pattern (regex)',
-      }).catch(() => ({ testPattern: null }));
-      if (testPattern === null)
-        continue;
-      if (testPattern.trim())
-        options.grep = testPattern;
-      else
-        options.grep = undefined;
-      await runTests(options, testServerConnection);
-      lastRun = { type: 'regular' };
-      continue;
-    }
-
-    if (command === 'failed') {
-      const failedTestIds = teleSuiteUpdater.rootSuite!.allTests().filter(t => !t.ok()).map(t => t.id);
-      await runTests({}, testServerConnection, { title: 'running failed tests', testIds: failedTestIds });
-      lastRun = { type: 'failed', failedTestIds };
-      continue;
-    }
-
-    if (command === 'repeat') {
-      if (lastRun.type === 'regular') {
-        await runTests(options, testServerConnection, { title: 're-running tests' });
-        continue;
-      } else if (lastRun.type === 'changed') {
-        await runTests(options, testServerConnection, { title: 're-running tests', testIds: lastRun.dirtyTestIds });
-      } else if (lastRun.type === 'failed') {
-        await runTests({}, testServerConnection, { title: 're-running tests', testIds: lastRun.failedTestIds });
+      const waitForCommand = readCommand();
+      const command = await Promise.race([
+        onDirtyTests,
+        waitForCommand.result,
+        signalWatcher.promise().then(() => 'interrupted' as const),
+      ]);
+      if (command === 'changed' || signalWatcher.hadSignal())
+        waitForCommand.dispose();
+      if (signalWatcher.hadSignal()) {
+        result = 'interrupted';
+        break;
       }
-      continue;
+      if (bufferMode && command === 'changed')
+        continue;
+
+      const shouldRunChangedFiles = bufferMode ? command === 'run' : command === 'changed';
+      if (shouldRunChangedFiles) {
+        if (dirtyTestIds.size === 0)
+          continue;
+
+        const testIds = [...dirtyTestIds];
+        dirtyTestIds.clear();
+        dirtyTestFiles.clear();
+        await runTests(options, testServerConnection, { testIds, title: 'files changed' });
+        lastRun = { type: 'changed', dirtyTestIds: testIds };
+        continue;
+      }
+
+      if (command === 'run') {
+        // All means reset filters.
+        await runTests(options, testServerConnection);
+        lastRun = { type: 'regular' };
+        continue;
+      }
+
+      if (command === 'project') {
+        const { selectedProjects } = await Promise.race([
+          enquirer.prompt<{ selectedProjects: string[] }>({
+            type: 'multiselect',
+            name: 'selectedProjects',
+            message: 'Select projects',
+            choices: projectNames,
+          }).catch(() => ({ selectedProjects: null })),
+          signalWatcher.promise().then(() => ({ selectedProjects: null })),
+        ]);
+        if (!selectedProjects)
+          continue;
+        options.projects = selectedProjects.length ? selectedProjects : undefined;
+        await runTests(options, testServerConnection);
+        lastRun = { type: 'regular' };
+        continue;
+      }
+
+      if (command === 'file') {
+        const { filePattern } = await Promise.race([
+          enquirer.prompt<{ filePattern: string }>({
+            type: 'text',
+            name: 'filePattern',
+            message: 'Input filename pattern (regex)',
+          }).catch(() => ({ filePattern: null })),
+          signalWatcher.promise().then(() => ({ filePattern: null })),
+        ]);
+        if (filePattern === null)
+          continue;
+        if (filePattern.trim())
+          options.files = filePattern.split(' ');
+        else
+          options.files = undefined;
+        await runTests(options, testServerConnection);
+        lastRun = { type: 'regular' };
+        continue;
+      }
+
+      if (command === 'grep') {
+        const { testPattern } = await Promise.race([
+          enquirer.prompt<{ testPattern: string }>({
+            type: 'text',
+            name: 'testPattern',
+            message: 'Input test name pattern (regex)',
+          }).catch(() => ({ testPattern: null })),
+          signalWatcher.promise().then(() => ({ testPattern: null })),
+        ]);
+        if (testPattern === null)
+          continue;
+        if (testPattern.trim())
+          options.grep = testPattern;
+        else
+          options.grep = undefined;
+        await runTests(options, testServerConnection);
+        lastRun = { type: 'regular' };
+        continue;
+      }
+
+      if (command === 'failed') {
+        const failedTestIds = teleSuiteUpdater.rootSuite!.allTests().filter(t => !t.ok()).map(t => t.id);
+        await runTests({}, testServerConnection, { title: 'running failed tests', testIds: failedTestIds });
+        lastRun = { type: 'failed', failedTestIds };
+        continue;
+      }
+
+      if (command === 'repeat') {
+        if (lastRun.type === 'regular') {
+          await runTests(options, testServerConnection, { title: 're-running tests' });
+          continue;
+        } else if (lastRun.type === 'changed') {
+          await runTests(options, testServerConnection, { title: 're-running tests', testIds: lastRun.dirtyTestIds });
+        } else if (lastRun.type === 'failed') {
+          await runTests({}, testServerConnection, { title: 're-running tests', testIds: lastRun.failedTestIds });
+        }
+        continue;
+      }
+
+      if (command === 'toggle-show-browser') {
+        await toggleShowBrowser();
+        continue;
+      }
+
+      if (command === 'toggle-buffer-mode') {
+        bufferMode = !bufferMode;
+        continue;
+      }
+
+      if (command === 'exit')
+        break;
+
+      if (command === 'interrupted') {
+        result = 'interrupted';
+        break;
+      }
     }
 
-    if (command === 'toggle-show-browser') {
-      await toggleShowBrowser();
-      continue;
-    }
-
-    if (command === 'toggle-buffer-mode') {
-      bufferMode = !bufferMode;
-      continue;
-    }
-
-    if (command === 'exit')
-      break;
-
-    if (command === 'interrupted') {
+    if (signalWatcher.hadSignal())
       result = 'interrupted';
-      break;
-    }
+  } finally {
+    if (process.stdin.isTTY)
+      process.stdin.setRawMode(false);
+    await showBrowserServer?.close();
+    showBrowserServer = undefined;
+    connectWsEndpoint = undefined;
+    const teardown = await testServerConnection.runGlobalTeardown({});
+    signalWatcher.disarm();
+    if (result === 'passed' && teardown.status)
+      result = teardown.status;
   }
 
-  const teardown = await testServerConnection.runGlobalTeardown({});
-
-  return result === 'passed' ? teardown.status : result;
+  return result;
 }
 
 function readKeyPress<T extends string>(handler: (text: string, key: any) => T | undefined): { dispose(): void; result: Promise<T> } {

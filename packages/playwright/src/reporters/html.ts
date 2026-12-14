@@ -38,6 +38,7 @@ import { extractZip } from '@utils/third_party/extractZip';
 declare const __PW_HMR__: boolean;
 
 import { createTestFilter, filterTests, formatError, formatResultFailure, internalScreen } from './base';
+import { lastInterruptSignal } from '../runner/signalWatcher';
 import { resolveReporterOutputPath, stripAnsiEscapes } from '../util';
 
 import type { ReportConfigureParams, ReportEndParams, ReporterV2 } from './reporterV2';
@@ -171,6 +172,9 @@ class HtmlReporter implements ReporterV2 {
 
   async onExit() {
     if (process.env.CI || !this._buildResult)
+      return;
+    const signal = lastInterruptSignal();
+    if (signal === 'SIGTERM' || signal === 'SIGHUP')
       return;
     const { ok, singleTestId } = this._buildResult;
     const shouldOpen = !isCodingAgent() && !!process.stdin.isTTY && (this._open === 'always' || (!ok && this._open === 'on-failure'));

@@ -10,5 +10,8 @@ node_modules/mime
 node_modules/open
 node_modules/yazl
 
+[html.ts]
+../runner/signalWatcher.ts
+
 [merge.ts]
 ../runner/reporters.ts

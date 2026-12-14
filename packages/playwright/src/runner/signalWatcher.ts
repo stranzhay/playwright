@@ -51,6 +51,10 @@ export class SignalWatcher {
   }
 }
 
+export function lastInterruptSignal(): NodeJS.Signals | undefined {
+  return FixedNodeSignalHandler.lastSignal();
+}
+
 export function interruptExitCode(): number {
   const signal = FixedNodeSignalHandler.lastSignal();
   return (signal && kSignalExitCodes[signal]) ?? 130;
@@ -61,7 +65,27 @@ class FixedNodeSignalHandler {
   private static _handlers: (() => void)[] = [];
   private static _ignoreNextSignals = false;
   private static _handlerInstalled = false;
+  private static _stdioHandlerInstalled = false;
   private static _lastSignal: NodeJS.Signals | undefined;
+
+  static _onStdoutError = (err: NodeJS.ErrnoException) => {
+    // eslint-disable-next-line no-restricted-properties
+    this._onStdioError(process.stdout, err);
+  };
+
+  static _onStderrError = (err: NodeJS.ErrnoException) => {
+    // eslint-disable-next-line no-restricted-properties
+    this._onStdioError(process.stderr, err);
+  };
+
+  static _onStdioError(stream: NodeJS.WriteStream, err: NodeJS.ErrnoException) {
+    // EIO happens when the controlling terminal closes (possibly slightly before SIGHUP arrives);
+    // EPIPE happens if stdio pipes are closed while signal-triggered teardown is running.
+    if (err.code === 'EIO' || (this._lastSignal && err.code === 'EPIPE'))
+      return;
+    if (stream.listenerCount('error') === 1)
+      throw err;
+  }
 
   static _dispatch = (signal: NodeJS.Signals) => {
     if (this._ignoreNextSignals)
@@ -100,6 +124,16 @@ class FixedNodeSignalHandler {
   static _install() {
     if (!this._handlerInstalled) {
       this._handlerInstalled = true;
+      // Install stdio error handlers before a PTY hangup can occur: lazy tty.WriteStream
+      // initialization after PTY master close can hang on macOS, and an in-flight write
+      // can hit EIO slightly before SIGHUP is delivered.
+      if (!this._stdioHandlerInstalled) {
+        this._stdioHandlerInstalled = true;
+        // eslint-disable-next-line no-restricted-properties
+        process.stdout.on('error', this._onStdoutError);
+        // eslint-disable-next-line no-restricted-properties
+        process.stderr.on('error', this._onStderrError);
+      }
       for (const signal of kSignals)
         process.on(signal, this._dispatch);
     }
@@ -110,6 +144,15 @@ class FixedNodeSignalHandler {
       this._handlerInstalled = false;
       for (const signal of kSignals)
         process.off(signal, this._dispatch);
+      // Once a signal has been received, keep broken-stdio errors suppressed through
+      // reporter.onEnd/onExit and final stdout/stderr flush.
+      if (this._stdioHandlerInstalled && !this._lastSignal) {
+        this._stdioHandlerInstalled = false;
+        // eslint-disable-next-line no-restricted-properties
+        process.stdout.off('error', this._onStdoutError);
+        // eslint-disable-next-line no-restricted-properties
+        process.stderr.off('error', this._onStderrError);
+      }
     }
   }
 
