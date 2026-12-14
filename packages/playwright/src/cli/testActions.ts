@@ -20,7 +20,7 @@ import path from 'path';
 import { gracefullyProcessExitDoNotHang } from '@utils/processLauncher';
 
 import { builtInReporters, configLoader, ipc } from '../common';
-import { base, projectUtils, testServer, watchMode, testRunner, runnerReporters } from '../runner';
+import { base, interruptExitCode, projectUtils, testServer, watchMode, testRunner, runnerReporters } from '../runner';
 import type { ReporterDescription } from '../../types/test';
 import type { TestRunOptions } from '../runner/tasks';
 
@@ -60,8 +60,7 @@ export async function runTests(args: string[], opts: { [key: string]: any }) {
       project: opts.project || undefined,
       reporter: Array.isArray(opts.reporter) ? opts.reporter : opts.reporter ? [opts.reporter] : undefined,
     });
-    const exitCode = status === 'interrupted' ? 130 : (status === 'passed' ? 0 : 1);
-    gracefullyProcessExitDoNotHang(exitCode);
+    gracefullyProcessExitDoNotHang(exitCodeForStatus(status));
     return;
   }
 
@@ -77,29 +76,31 @@ export async function runTests(args: string[], opts: { [key: string]: any }) {
           grep: opts.grep
         }
     );
-    const exitCode = status === 'interrupted' ? 130 : (status === 'passed' ? 0 : 1);
-    gracefullyProcessExitDoNotHang(exitCode);
+    gracefullyProcessExitDoNotHang(exitCodeForStatus(status));
     return;
   }
 
   const status = await testRunner.runAllTestsWithConfig(config, options);
-  const exitCode = status === 'interrupted' ? 130 : (status === 'passed' ? 0 : 1);
-  gracefullyProcessExitDoNotHang(exitCode);
+  gracefullyProcessExitDoNotHang(exitCodeForStatus(status));
 }
 
 export async function runTestServerAction(opts: { [key: string]: any }) {
   const host = opts.host;
   const port = opts.port ? +opts.port : undefined;
   const status = await testServer.runTestServer(opts.config, { }, { host, port });
-  const exitCode = status === 'interrupted' ? 130 : (status === 'passed' ? 0 : 1);
-  gracefullyProcessExitDoNotHang(exitCode);
+  gracefullyProcessExitDoNotHang(exitCodeForStatus(status));
 }
 
 export async function clearCache(opts: { [key: string]: any }) {
   const runner = new testRunner.TestRunner(configLoader.resolveConfigLocation(opts.config), {});
   const { status } = await runner.clearCache(runnerReporters.createErrorCollectingReporter(base.terminalScreen));
-  const exitCode = status === 'interrupted' ? 130 : (status === 'passed' ? 0 : 1);
-  gracefullyProcessExitDoNotHang(exitCode);
+  gracefullyProcessExitDoNotHang(exitCodeForStatus(status));
+}
+
+function exitCodeForStatus(status: testRunner.FullResultStatus): number {
+  if (status === 'interrupted')
+    return interruptExitCode();
+  return status === 'passed' ? 0 : 1;
 }
 
 function overridesFromOptions(options: { [key: string]: any }): ipc.ConfigCLIOverrides {

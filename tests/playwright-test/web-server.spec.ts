@@ -15,6 +15,7 @@
  */
 
 import type http from 'http';
+import os from 'os';
 import path from 'path';
 import { test, expect, parseTestRunnerOutput } from './playwright-test-fixtures';
 import type { RunResult } from './playwright-test-fixtures';
@@ -966,6 +967,68 @@ test.describe('gracefulShutdown option', () => {
     expect(parseOutputLines(result).sort()).toEqual(['childprocess received SIGINT', 'webserver received SIGINT but stubbornly refuses to wind down']);
   });
 });
+
+for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const) {
+  test(`should stop webServer on ${signal}`, { annotation: { type: 'issue', description: 'https://github.com/microsoft/playwright/issues/44738' } }, async ({ interactWithTestRunner, findFreePort }) => {
+    test.skip(process.platform === 'win32', `No sending ${signal} on Windows`);
+
+    const port = await findFreePort();
+    const testProcess = await interactWithTestRunner({
+      'server.js': `
+        const http = require('http');
+        http.createServer((req, res) => res.end('ok')).listen(${port}, '127.0.0.1', () => {
+          console.log('%%SERVER-PID=' + process.pid + '%%');
+        });
+      `,
+      'test.spec.ts': `
+        import { test } from '@playwright/test';
+        test('slow', async () => {
+          console.log('\\n%%SEND-SIGNAL%%');
+          await new Promise(() => {});
+        });
+      `,
+      'playwright.config.ts': `
+        export default {
+          webServer: {
+            command: 'node server.js',
+            url: 'http://127.0.0.1:${port}',
+            stdout: 'pipe',
+          },
+        };
+      `,
+    }, { workers: 1 });
+
+    let serverPid: number | undefined;
+    try {
+      await testProcess.waitForOutput('%%SERVER-PID=');
+      await testProcess.waitForOutput('%%SEND-SIGNAL%%');
+      const pidMatch = testProcess.output.match(/%%SERVER-PID=(\d+)%%/);
+      expect(pidMatch).toBeTruthy();
+      serverPid = +pidMatch![1];
+
+      process.kill(testProcess.process.pid!, signal);
+      const { exitCode } = await testProcess.exited;
+      expect(exitCode).toBe(128 + os.constants.signals[signal]);
+
+      const result = parseTestRunnerOutput(testProcess.output);
+      expect(result.interrupted).toBe(1);
+      await expect.poll(() => {
+        try {
+          process.kill(serverPid!, 0);
+          return true;
+        } catch {
+          return false;
+        }
+      }, { timeout: 2000 }).toBe(false);
+    } finally {
+      if (serverPid) {
+        try {
+          process.kill(serverPid, 'SIGKILL');
+        } catch {}
+      }
+    }
+  });
+}
 
 test.describe('name option', () => {
   test('should use custom prefix', async ({ runInlineTest }, { workerIndex }) => {

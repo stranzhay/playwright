@@ -69,6 +69,7 @@ export function startProcessRunner(create: (params: any) => ProcessRunner) {
   process.on('disconnect', () => gracefullyCloseAndExit(true));
   process.on('SIGINT', () => {});
   process.on('SIGTERM', () => {});
+  process.on('SIGHUP', () => {});
 
   process.on('message', async (message: any) => {
     if (message.method === '__init__') {

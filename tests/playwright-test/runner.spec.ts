@@ -15,6 +15,7 @@
  */
 
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import { test, expect, parseTestRunnerOutput, countTimes } from './playwright-test-fixtures';
 
@@ -739,6 +740,41 @@ test('slow double SIGINT should be respected in reporter.onExit', async ({ inter
   expect(result.output).toContain('MyReporter.onExit started');
   expect(result.output).not.toContain('MyReporter.onExit finished');
 });
+
+for (const signal of ['SIGTERM', 'SIGHUP'] as const) {
+  test(`${signal} should stop workers and run global teardown`, { annotation: { type: 'issue', description: 'https://github.com/microsoft/playwright/issues/44738' } }, async ({ interactWithTestRunner }) => {
+    test.skip(process.platform === 'win32', `No sending ${signal} on Windows`);
+
+    const testProcess = await interactWithTestRunner({
+      'playwright.config.ts': `
+        export default { globalTeardown: './globalTeardown.ts' };
+      `,
+      'globalTeardown.ts': `
+        export default async function() {
+          console.log('%%global-teardown%%');
+        }
+      `,
+      'a.spec.ts': `
+        import { test } from '@playwright/test';
+        test('interrupted', async () => {
+          console.log('\\n%%SEND-SIGNAL%%');
+          await new Promise(() => {});
+        });
+      `,
+    }, { workers: 1 });
+    await testProcess.waitForOutput('%%SEND-SIGNAL%%');
+    process.kill(-testProcess.process.pid!, signal);
+    const { exitCode } = await testProcess.exited;
+    expect(exitCode).toBe(128 + os.constants.signals[signal]);
+
+    const result = parseTestRunnerOutput(testProcess.output);
+    expect(result.passed).toBe(0);
+    expect(result.failed).toBe(0);
+    expect(result.interrupted).toBe(1);
+    expect(result.output).toContain('%%global-teardown%%');
+    expect(result.output).not.toContain('worker process exited unexpectedly');
+  });
+}
 
 test('unhandled exception in test.fail should restart worker and continue', async ({ runInlineTest }) => {
   const files = {

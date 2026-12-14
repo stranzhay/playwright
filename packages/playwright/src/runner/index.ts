@@ -24,6 +24,7 @@ export * as testServer from './testServer';
 export * as watchMode from './watchMode';
 export * as projectUtils from './projectUtils';
 export * as runnerReporters from './reporters';
+export { interruptExitCode } from './signalWatcher';
 export * as base from '../reporters/base';
 export * as html from '../reporters/html';
 export * as merge from '../reporters/merge';

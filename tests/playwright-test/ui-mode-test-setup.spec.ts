@@ -16,6 +16,7 @@
 
 import { test, expect, retries, dumpTestTree, traceFrame } from './ui-mode-fixtures';
 import type { WebSocketRoute } from './stable-test-runner';
+import os from 'os';
 import path from 'path';
 
 test.describe.configure({ mode: 'parallel', retries });
@@ -313,36 +314,40 @@ test('should run part of the setup only', async ({ runUITest }) => {
 
 for (const useWeb of [true, false]) {
   test.describe(`web-mode: ${useWeb}`, () => {
-    test('should run teardown with SIGINT', async ({ runUITest, nodeVersion }) => {
-      test.skip(process.platform === 'win32', 'No sending SIGINT on Windows');
-      test.skip(nodeVersion.major < 18);
-      const { page, testProcess } = await runUITest({
-        'playwright.config.ts': `
-          import { defineConfig } from '@playwright/test';
-          export default defineConfig({
-            globalTeardown: './globalTeardown.ts',
-          });
-        `,
-        'globalTeardown.ts': `
-          export default async () => {
-            console.log('\\n%%from-global-teardown0000')
-            await new Promise(f => setTimeout(f, 3000));
-            console.log('\\n%%from-global-teardown3000')
-          };
-        `,
-        'a.test.js': `
-          import { test, expect } from '@playwright/test';
-          test('should work', async ({}) => {});
-        `
-      }, null, { useWeb });
-      await page.getByTitle('Run all').click();
-      await expect(page.getByTestId('status-line')).toHaveText('1/1 (100%) — 1 passed');
-      await testProcess.kill('SIGINT');
-      await expect.poll(() => testProcess.outputLines()).toEqual([
-        'from-global-teardown0000',
-        'from-global-teardown3000',
-      ]);
-    });
+    for (const signal of ['SIGINT', 'SIGTERM'] as const) {
+      test(`should run teardown with ${signal}`, async ({ runUITest, nodeVersion }) => {
+        test.skip(process.platform === 'win32', `No sending ${signal} on Windows`);
+        test.skip(nodeVersion.major < 18);
+        const { page, testProcess } = await runUITest({
+          'playwright.config.ts': `
+            import { defineConfig } from '@playwright/test';
+            export default defineConfig({
+              globalTeardown: './globalTeardown.ts',
+            });
+          `,
+          'globalTeardown.ts': `
+            export default async () => {
+              console.log('\\n%%from-global-teardown0000')
+              await new Promise(f => setTimeout(f, 3000));
+              console.log('\\n%%from-global-teardown3000')
+            };
+          `,
+          'a.test.js': `
+            import { test, expect } from '@playwright/test';
+            test('should work', async ({}) => {});
+          `
+        }, null, { useWeb });
+        await page.getByTitle('Run all').click();
+        await expect(page.getByTestId('status-line')).toHaveText('1/1 (100%) — 1 passed');
+        process.kill(-testProcess.process.pid!, signal);
+        const { exitCode } = await testProcess.exited;
+        expect(exitCode).toBe(128 + os.constants.signals[signal]);
+        await expect.poll(() => testProcess.outputLines()).toEqual([
+          'from-global-teardown0000',
+          'from-global-teardown3000',
+        ]);
+      });
+    }
 
     test('should serve UI mode under a random path', { annotation: { type: 'issue', description: 'https://github.com/microsoft/playwright/issues/44358' } }, async ({ runUITest }) => {
       const { page } = await runUITest({

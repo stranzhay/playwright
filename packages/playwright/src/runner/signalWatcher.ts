@@ -14,23 +14,32 @@
  * limitations under the License.
  */
 
-export class SigIntWatcher {
+import os from 'os';
+
+const kSignalExitCodes: Partial<Record<NodeJS.Signals, number>> = {
+  SIGINT: 128 + os.constants.signals.SIGINT,
+  SIGTERM: 128 + os.constants.signals.SIGTERM,
+  SIGHUP: 128 + os.constants.signals.SIGHUP,
+};
+const kSignals = Object.keys(kSignalExitCodes) as NodeJS.Signals[];
+
+export class SignalWatcher {
   private _hadSignal: boolean = false;
-  private _sigintPromise: Promise<void>;
-  private _sigintHandler: () => void;
+  private _signalPromise: Promise<void>;
+  private _signalHandler: () => void;
   constructor() {
-    let sigintCallback: () => void;
-    this._sigintPromise = new Promise<void>(f => sigintCallback = f);
-    this._sigintHandler = () => {
-      FixedNodeSIGINTHandler.off(this._sigintHandler);
+    let signalCallback: () => void;
+    this._signalPromise = new Promise<void>(f => signalCallback = f);
+    this._signalHandler = () => {
+      FixedNodeSignalHandler.off(this._signalHandler);
       this._hadSignal = true;
-      sigintCallback();
+      signalCallback();
     };
-    FixedNodeSIGINTHandler.on(this._sigintHandler);
+    FixedNodeSignalHandler.on(this._signalHandler);
   }
 
   promise(): Promise<void> {
-    return this._sigintPromise;
+    return this._signalPromise;
   }
 
   hadSignal(): boolean {
@@ -38,25 +47,32 @@ export class SigIntWatcher {
   }
 
   disarm() {
-    FixedNodeSIGINTHandler.off(this._sigintHandler);
+    FixedNodeSignalHandler.off(this._signalHandler);
   }
 }
 
-// NPM/NPX will send us duplicate SIGINT signals, so we need to ignore them.
-class FixedNodeSIGINTHandler {
-  private static _handlers: (() => void)[] = [];
-  private static _ignoreNextSIGINTs = false;
-  private static _handlerInstalled = false;
+export function interruptExitCode(): number {
+  const signal = FixedNodeSignalHandler.lastSignal();
+  return (signal && kSignalExitCodes[signal]) ?? 130;
+}
 
-  static _dispatch = () => {
-    if (this._ignoreNextSIGINTs)
+// NPM/NPX will send us duplicate SIGINT signals, so we need to ignore them.
+class FixedNodeSignalHandler {
+  private static _handlers: (() => void)[] = [];
+  private static _ignoreNextSignals = false;
+  private static _handlerInstalled = false;
+  private static _lastSignal: NodeJS.Signals | undefined;
+
+  static _dispatch = (signal: NodeJS.Signals) => {
+    if (this._ignoreNextSignals)
       return;
 
-    this._ignoreNextSIGINTs = true;
+    this._ignoreNextSignals = true;
+    this._lastSignal = signal;
     setTimeout(() => {
-      this._ignoreNextSIGINTs = false;
-      // We remove the handler so that second Ctrl+C immediately kills the process
-      // via the default sigint handler. This is handy in the case where our shutdown
+      this._ignoreNextSignals = false;
+      // We remove the handler so that a second signal immediately kills the process
+      // via the default signal handler. This is handy in the case where our shutdown
       // takes a lot of time or is buggy.
       //
       // When running through NPM we might get multiple SIGINT signals
@@ -69,7 +85,7 @@ class FixedNodeSIGINTHandler {
       // with default handler without printing the results.
       // We work around this by giving NPM 1000ms to send us duplicate signals.
       // The side effect is that slow shutdown or bug in our process will force
-      // the user to hit Ctrl+C again after at least a second.
+      // the user to send the signal again after at least a second.
       if (!this._handlers.length)
         this._uninstall();
     }, 1000);
@@ -77,17 +93,23 @@ class FixedNodeSIGINTHandler {
       handler();
   };
 
+  static lastSignal(): NodeJS.Signals | undefined {
+    return this._lastSignal;
+  }
+
   static _install() {
     if (!this._handlerInstalled) {
       this._handlerInstalled = true;
-      process.on('SIGINT', this._dispatch);
+      for (const signal of kSignals)
+        process.on(signal, this._dispatch);
     }
   }
 
   static _uninstall() {
     if (this._handlerInstalled) {
       this._handlerInstalled = false;
-      process.off('SIGINT', this._dispatch);
+      for (const signal of kSignals)
+        process.off(signal, this._dispatch);
     }
   }
 
@@ -99,7 +121,7 @@ class FixedNodeSIGINTHandler {
 
   static off(handler: () => void) {
     this._handlers = this._handlers.filter(h => h !== handler);
-    if (!this._ignoreNextSIGINTs && !this._handlers.length)
+    if (!this._ignoreNextSignals && !this._handlers.length)
       this._uninstall();
   }
 }

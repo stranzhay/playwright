@@ -16,6 +16,7 @@
 
 import { test, expect, parseTestRunnerOutput } from './playwright-test-fixtures';
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import { spawnSync } from 'child_process';
 import { registry } from '../../packages/playwright-core/lib/coreBundle';
@@ -477,6 +478,36 @@ test('should report click error on sigint', async ({ interactWithTestRunner }) =
   expect(result.interrupted).toBe(1);
   expect(result.output).toContain(`5 |         const promise = page.click('text=Missing');`);
 });
+
+for (const signal of ['SIGTERM', 'SIGHUP'] as const) {
+  test(`should run afterEach with open page on ${signal}`, { annotation: { type: 'issue', description: 'https://github.com/microsoft/playwright/issues/44738' } }, async ({ interactWithTestRunner }) => {
+    test.skip(process.platform === 'win32', `No sending ${signal} on Windows`);
+
+    const testProcess = await interactWithTestRunner({
+      'a.test.ts': `
+        import { test } from '@playwright/test';
+        test.afterEach(async ({ page }) => {
+          console.log('%%afterEach=' + await page.evaluate(() => document.body.textContent));
+        });
+        test('interrupted', async ({ page }) => {
+          await page.setContent('<div>hello</div>');
+          console.log('\\n%%SEND-SIGNAL%%');
+          await new Promise(() => {});
+        });
+      `,
+    }, { workers: 1 });
+    await testProcess.waitForOutput('%%SEND-SIGNAL%%');
+    process.kill(-testProcess.process.pid!, signal);
+    const { exitCode } = await testProcess.exited;
+    expect(exitCode).toBe(128 + os.constants.signals[signal]);
+
+    const result = parseTestRunnerOutput(testProcess.output);
+    expect(result.passed).toBe(0);
+    expect(result.failed).toBe(0);
+    expect(result.interrupted).toBe(1);
+    expect(result.output).toContain('%%afterEach=hello');
+  });
+}
 
 test('should work with video: retain-on-failure', async ({ runInlineTest }) => {
   const result = await runInlineTest({

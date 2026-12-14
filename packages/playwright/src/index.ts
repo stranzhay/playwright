@@ -220,6 +220,8 @@ const playwrightFixtures: Fixtures<TestFixtures, WorkerFixtures, UtilityTestFixt
   _browserOptions: [async ({ playwright, headless, channel, launchOptions }, use) => {
     const options: LaunchOptions = {
       handleSIGINT: false,
+      handleSIGTERM: false,
+      handleSIGHUP: false,
       ...launchOptions,
       tracesDir: tracing().tracesDir(),
       artifactsDir: tracing().artifactsDir(),
