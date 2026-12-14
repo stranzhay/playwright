@@ -95,9 +95,10 @@ class FixedNodeSignalHandler {
     this._lastSignal = signal;
     setTimeout(() => {
       this._ignoreNextSignals = false;
-      // We remove the handler so that a second signal immediately kills the process
-      // via the default signal handler. This is handy in the case where our shutdown
-      // takes a lot of time or is buggy.
+      // Once no watcher is armed, remove the listener so a subsequent signal kills the
+      // process via the default signal handler (for example if reporter cleanup hangs).
+      // While a teardown watcher is armed, a subsequent signal after the 1000ms debounce
+      // instead triggers that watcher to abort teardown.
       //
       // When running through NPM we might get multiple SIGINT signals
       // for a single Ctrl+C - this is an NPM bug present since NPM v6+.
@@ -105,11 +106,11 @@ class FixedNodeSignalHandler {
       // https://github.com/npm/cli/issues/2124
       // https://github.com/npm/cli/issues/5021
       //
-      // Therefore, removing the handler too soon will just kill the process
-      // with default handler without printing the results.
+      // Therefore, clearing the debounce or removing the listener too soon would abort
+      // teardown or kill the process via the default handler without printing the results.
       // We work around this by giving NPM 1000ms to send us duplicate signals.
-      // The side effect is that slow shutdown or bug in our process will force
-      // the user to send the signal again after at least a second.
+      // The side effect is that a slow shutdown or hung cleanup requires sending the
+      // signal again after at least a second.
       if (!this._handlers.length)
         this._uninstall();
     }, 1000);
